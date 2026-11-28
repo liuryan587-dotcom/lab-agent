@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from langchain_openai import ChatOpenAI
-from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
 
@@ -15,7 +15,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models.user import User
 from app.schemas.ai import ChatRequest
-from app.services import agent_tools, chat_history_service, trace_service
+from app.services import agent_tools, chat_history_service, guard, trace_service
 
 # 注意：from fastapi import logger 拿到的是「模块」而不是 logger 实例，
 # 调用 logger.exception() 会抛 AttributeError，反而把真实异常顶掉
@@ -354,6 +354,14 @@ async def stream_agent(current_user: User, data: ChatRequest):
                 if isinstance(output, dict) and output.get("messages"):
                     final_messages = output["messages"]
 
+        # 守卫拦截时 guard_node 直接追加一条 AIMessage 固定话术，不走 chat model 流式吐字；
+        # 前端靠 token 事件拼回答，这里补发一条，否则前端拿不到拦截文案
+        if not answer_text and final_messages:
+            last = final_messages[-1]
+            if isinstance(last, AIMessage) and last.content:
+                answer_text = str(last.content)
+                yield {"type": "token", "content": answer_text}
+
         # 正常跑完：不要在 done 里再带一份全文，前端已经用 token 拼好了
         yield {"type": "done"}
     except BusinessException as exc:
@@ -384,6 +392,33 @@ async def stream_agent(current_user: User, data: ChatRequest):
         )
 
 
+class AgentState(MessagesState):
+    """在 MessagesState 上多带一个守卫标记。
+
+    guard 节点命中拦截时写 True，放行写 False。输入侧不提供该字段，
+    路由函数用 state.get("blocked", False) 兜底读取，避免依赖 TypedDict 默认值。
+    """
+
+    blocked: bool
+
+
+def guard_node(state: AgentState) -> dict:
+    """图最前面的守卫节点：判断本轮用户输入该不该进 Agent。
+
+    拦截时把固定话术作为一条 AIMessage 追加进 messages 并打 blocked=True，
+    随后走 END（不调模型、不调工具）；放行时只写 blocked=False，原流程不变。
+    """
+    text = _last_user_text(state["messages"])
+    verdict = guard.evaluate(text)
+    if verdict.blocked:
+        return {"blocked": True, "messages": [AIMessage(content=verdict.reply)]}
+    return {"blocked": False}
+
+
+def _route_after_guard(state: AgentState) -> str:
+    return "END" if state.get("blocked") else "agent"
+
+
 def build_agent(current_user: User, thread_id: str | None = None):
     tools = agent_tools.build_tools(current_user, thread_id)
     llm = ChatOpenAI(
@@ -404,10 +439,16 @@ def build_agent(current_user: User, thread_id: str | None = None):
         response = llm.invoke(state["messages"])
         return {"messages": [response]}
 
-    graph = StateGraph(MessagesState)
+    graph = StateGraph(AgentState)
+    graph.add_node("guard", guard_node)  # 入口守卫：拦截注入/越界/脏数据
     graph.add_node("agent", agent_node)  # 调用大模型的节点
     graph.add_node("tools", ToolNode(tools))  # tool call的节点
-    graph.add_edge(START, "agent")  # 流程的起点，call LLM
+    graph.add_edge(START, "guard")  # 流程起点：先进守卫判断
+    graph.add_conditional_edges(
+        "guard",
+        _route_after_guard,
+        {"agent": "agent", "END": END},
+    )
     graph.add_conditional_edges(
         "agent", tools_condition
     )  # 看有无tool_call 有就继续call 没有就END输出
