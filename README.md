@@ -87,14 +87,19 @@ lab-agent/
 │   │   └── utils/             JWT、密码等基础能力
 │   ├── data/kb/              知识库 Markdown 文档
 │   ├── tests/                 服务测试与 Agent 评估集
+│   ├── scripts/               种子数据、评估报告等脚本
+│   ├── Dockerfile
 │   ├── pyproject.toml
 │   └── README.md              后端详细启动说明
 ├── frontend/
 │   ├── src/views/            登录、预约、管理和 AI 对话页面
 │   ├── src/api/              后端 API 封装
+│   ├── Dockerfile
+│   ├── nginx.conf            生产环境的静态托管 + /api 反代
 │   └── package.json
 ├── assets/screenshots/       README 用的界面截图
 ├── docs/                     架构、评估和学习记录
+├── docker-compose.yml        MySQL + 后端 + 前端 一键部署
 └── README.md
 ```
 
@@ -194,6 +199,27 @@ UPDATE users SET role = 'admin' WHERE username = '你的账号';
 ```
 
 完整的环境变量、常见报错和目录说明见 [backend/README.md](backend/README.md)。
+
+## Docker 部署（MySQL + 后端 + 前端 一键起）
+
+宿主机需要先跑着 Ollama（embedding 用）。模型体积大、容器重启会丢，所以不放进 compose。
+
+```powershell
+Copy-Item .env.example .env          # 填 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
+docker compose up -d --build
+docker compose exec backend python scripts/seed_mysql.py   # 首次灌演示数据
+```
+
+打开 <http://localhost:8080>，用 `demo_admin` / `demo_student` 登录，密码都是 `Demo123456!`。
+
+几个已经踩过的坑，配置里都处理了：
+
+- **时区**必须显式设成 `Asia/Shanghai`。容器默认 UTC，会让「今天几号」「现在能不能约」整体偏 8 小时
+- 前端由 nginx 托管，`/api` 同源反代到后端，Agent 的 SSE 已关闭缓冲
+- 生产构建**不要**注入 `VITE_API_BASE_URL`，留空才能走同源 `/api`
+- `docker compose down` 保数据；`docker compose down -v` 连数据卷一起删
+
+详细说明见 [docker-compose.yml](docker-compose.yml)。
 
 ## Agent 评估
 
