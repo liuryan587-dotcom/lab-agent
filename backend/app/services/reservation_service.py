@@ -1,6 +1,5 @@
 import logging
-import traceback
-
+from datetime import date
 from sqlalchemy.orm import Session
 from datetime import datetime
 from app.common.exceptions import BusinessException
@@ -12,6 +11,8 @@ from app.schemas.reservation import ReservationCreateRequest, ReservationRespons
 from app.common.response import PageResponse
 import asyncio
 from app.database import SessionLocal
+from sqlalchemy.orm import Session
+from app.common.response import Response
 
 # 注意：from fastapi import logger 拿到的是「模块」而不是 logger 实例，
 # 调用 logger.exception() 会抛 AttributeError，反而把真实异常顶掉、掩盖故障原因
@@ -164,16 +165,42 @@ def has_conflict(
     return False
 
 
-def time_map(slots: list, minte: int = 60) -> list:
+def time_map(slots: list) -> list:
     """将 slots 中的数字映射成时间
     例如:0->00:00, 60->01:00, 120->02:00
     """
     result = []
     for slot in slots:
-        hour, minute = divmod(slot, minte)
+        hour, minute = divmod(slot, 60)
         result.append(f"{hour:02d}:{minute:02d}")
-    print(result)
     return result
+
+
+def to_minutes(hhmm: str) -> int:
+    """将时间字符串转换为分钟数"""
+    if hhmm is None:
+        raise BusinessException(code=400, message="该实验室未设置开放时间")
+    hour, minute = map(int, hhmm.split(":"))
+    return hour * 60 + minute
+
+
+def max_overlap(existing: list[tuple[int, int]], start: int, end: int) -> int:
+    """[start, end) 区间内，同一时刻最多有几条已有预约重叠。"""
+    overlap_list: list[tuple[int, int]] = []
+    for e_start, e_end in existing:
+        if has_conflict([(e_start, e_end)], start, end):
+            overlap_list.append((e_start, e_end))
+
+    events = []
+    for s_statr, e_end in overlap_list:
+        events.append((s_statr, 1))  # 预约开始，重叠数 +1
+        events.append((e_end, -1))  # 预约结束，重叠数 -1
+    events.sort(key=lambda x: (x[0], x[1]))  # 按时间排序，开始事件在结束事件之前
+    cur = best = 0
+    for _, delta in events:
+        cur += delta
+        best = max(best, cur)
+    return best
 
 
 def find_free_slots(
@@ -183,6 +210,8 @@ def find_free_slots(
     duration: int,
     step: int = 10,
     buffer: int = 0,
+    capacity: int = 1,
+    earliest: int = 0,
 ) -> dict[str, list]:
     """返回当天所有可以开始的时刻（分钟）。
 
@@ -206,12 +235,144 @@ def find_free_slots(
     slot_start = open_start
     start_times = []
     while slot_start + duration <= open_end:
-        if not has_conflict(existing, slot_start, slot_start + duration, buffer):
+        if slot_start < earliest:
+            slot_start += step
+            continue
+        window_start = slot_start - buffer
+        window_end = slot_start + duration + buffer
+        if max_overlap(existing, window_start, window_end) + 1 <= capacity:
             start_times.append(slot_start)
         slot_start += step
     start_times_hm = time_map(start_times)
     result = {"slots": start_times, "labels": start_times_hm}
     return result
+
+
+def get_lab_free_starts(
+    db: Session,
+    lab_id: int,
+    day: date,
+    duration: int = 60,
+    step: int = 10,
+    buffer: int = 0,
+) -> dict:
+    rows = (
+        db.query(Reservation)
+        .filter(
+            Reservation.lab_id == lab_id,
+            Reservation.date == day,
+            Reservation.status != 2,
+            Reservation.status != 3,
+        )
+        .all()
+    )
+    existing = [_interval(row) for row in rows]
+    lab = db.query(Lab).filter(Lab.id == lab_id).first()
+    if lab is None:
+        raise BusinessException(code=404, message=f"实验室{lab_id}不存在")
+    if not lab.capacity or lab.capacity <= 0:
+        raise BusinessException(code=400, message=f"实验室 {lab_id} 未设置容量")
+    capacity = lab.capacity
+    open_start = to_minutes(lab.open_time)
+    open_end = to_minutes(lab.close_time)
+    earliest = _earliest_for(day, open_start)
+    res = find_free_slots(
+        existing=existing,
+        open_start=open_start,
+        open_end=open_end,
+        duration=duration,
+        step=step,
+        buffer=buffer,
+        capacity=capacity,
+        earliest=earliest,
+    )
+
+    return res
+
+
+def _interval(row: Reservation) -> tuple[int, int]:
+    """把一条预约的 start_time/end_time 转成当天的分钟数区间。"""
+    return (
+        row.start_time.hour * 60 + row.start_time.minute,
+        row.end_time.hour * 60 + row.end_time.minute,
+    )
+
+
+def _earliest_for(day: date, open_start: int) -> int:
+    """今天要排除已经过去的时刻，其它日期从开门时间开始。"""
+    if day != date.today():
+        return open_start
+    now = datetime.now()
+    return max(open_start, now.hour * 60 + now.minute)
+
+
+def get_equipment_free_starts(
+    db: Session,
+    equipment_id: int,
+    day: date,
+    duration: int = 60,
+    step: int = 10,
+    buffer: int = 10,
+) -> dict:
+    """某台设备某天还能开始预约的时刻。
+
+    设备是**独占型**资源，和实验室的计数型不同：
+
+    - capacity 固定为 1
+    - 默认留 10 分钟清理时间（buffer），实验室没有这个需求（传 0）
+    - 开放时间沿用设备所属实验室的 open_time / close_time，设备表自己没有
+    """
+    equipment = db.get(Equipment, equipment_id)
+    if equipment is None:
+        raise BusinessException(code=404, message=f"设备{equipment_id}不存在")
+    if equipment.status != 1:
+        raise BusinessException(
+            code=400, message=f"设备「{equipment.name}」维修中，暂不可预约"
+        )
+
+    lab = db.get(Lab, equipment.lab_id)
+    if lab is None:
+        raise BusinessException(
+            code=404, message=f"设备所属实验室{equipment.lab_id}不存在"
+        )
+    if not lab.open_time or not lab.close_time:
+        raise BusinessException(
+            code=400, message=f"实验室「{lab.name}」未设置开放时间"
+        )
+
+    rows = (
+        db.query(Reservation)
+        .filter(
+            Reservation.equipment_id == equipment_id,
+            Reservation.date == day,
+            Reservation.status != 2,
+            Reservation.status != 3,
+        )
+        .all()
+    )
+    existing = [_interval(row) for row in rows]
+
+    open_start = to_minutes(lab.open_time)
+    open_end = to_minutes(lab.close_time)
+
+    res = find_free_slots(
+        existing=existing,
+        open_start=open_start,
+        open_end=open_end,
+        duration=duration,
+        step=step,
+        buffer=buffer,
+        capacity=1,
+        earliest=_earliest_for(day, open_start),
+    )
+
+    return {
+        **res,
+        "equipment_id": equipment.id,
+        "equipment_name": equipment.name,
+        "lab_id": lab.id,
+        "lab_name": lab.name,
+    }
 
 
 def get_reservation_page_list(

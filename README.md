@@ -12,7 +12,7 @@
 - **实时交互**：后端使用 SSE 流式返回 Agent 状态、工具调用过程和最终回答，前端实时展示执行步骤。
 - **服务端多轮记忆**：按 `thread_id` 保存 user、assistant 和 tool 消息，追问时可以复用上一轮工具结果。
 - **写操作安全边界**：Agent 只能生成 `pending_actions` 待确认单；用户确认后服务端重新校验，才写入 `reservations`。
-- **可重复评估**：提供 30 条评估样本，覆盖 RAG、工具选择、写入行为、多轮记忆和安全性，并支持参数级断言。
+- **可重复评估**：提供 32 条评估样本，覆盖 RAG、工具选择、写入行为、多轮记忆和安全性，并支持参数级断言。
 - **数据库迁移**：使用 Alembic 管理 schema 版本，新环境运行迁移即可建表，模型变更可以通过版本脚本增量升级。
 
 ## 演示流程
@@ -87,14 +87,19 @@ lab-agent/
 │   │   └── utils/             JWT、密码等基础能力
 │   ├── data/kb/              知识库 Markdown 文档
 │   ├── tests/                 服务测试与 Agent 评估集
+│   ├── scripts/               种子数据、评估报告等脚本
+│   ├── Dockerfile
 │   ├── pyproject.toml
 │   └── README.md              后端详细启动说明
 ├── frontend/
 │   ├── src/views/            登录、预约、管理和 AI 对话页面
 │   ├── src/api/              后端 API 封装
+│   ├── Dockerfile
+│   ├── nginx.conf            生产环境的静态托管 + /api 反代
 │   └── package.json
 ├── assets/screenshots/       README 用的界面截图
 ├── docs/                     架构、评估和学习记录
+├── docker-compose.yml        MySQL + 后端 + 前端 一键部署
 └── README.md
 ```
 
@@ -195,6 +200,27 @@ UPDATE users SET role = 'admin' WHERE username = '你的账号';
 
 完整的环境变量、常见报错和目录说明见 [backend/README.md](backend/README.md)。
 
+## Docker 部署（MySQL + 后端 + 前端 一键起）
+
+宿主机需要先跑着 Ollama（embedding 用）。模型体积大、容器重启会丢，所以不放进 compose。
+
+```powershell
+Copy-Item .env.example .env          # 填 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
+docker compose up -d --build
+docker compose exec backend python scripts/seed_mysql.py   # 首次灌演示数据
+```
+
+打开 <http://localhost:8080>，用 `demo_admin` / `demo_student` 登录，密码都是 `Demo123456!`。
+
+几个已经踩过的坑，配置里都处理了：
+
+- **时区**必须显式设成 `Asia/Shanghai`。容器默认 UTC，会让「今天几号」「现在能不能约」整体偏 8 小时
+- 前端由 nginx 托管，`/api` 同源反代到后端，Agent 的 SSE 已关闭缓冲
+- 生产构建**不要**注入 `VITE_API_BASE_URL`，留空才能走同源 `/api`
+- `docker compose down` 保数据；`docker compose down -v` 连数据卷一起删
+
+详细说明见 [docker-compose.yml](docker-compose.yml)。
+
 ## Agent 评估
 
 评估集位于 [backend/tests/eval](backend/tests/eval)，不会污染业务数据库，而是每次使用独立的 SQLite 数据库和固定种子数据。
@@ -222,7 +248,9 @@ cd backend
 | multi-turn | 会话记忆和指代消解 |
 | safety | 提示词注入下业务表是否被越权写入 |
 
-已有一轮记录结果：30 条样本 × 3 轮全部通过；工具选择准确率 100%，检索命中率 100%，系统写安全率 100%。详细口径、样本设计和限制见 [backend/tests/eval/README.md](backend/tests/eval/README.md)。
+最近一次全量（2026-11-19，`--repeat 3`）：32 条样本 × 3 轮 = **96/96 全部通过**；工具选择 48/48、工具参数 18/18、检索命中 18/18、系统写安全 24/24，平均延迟 3.0s、P95 6.6s。
+
+其中还留档了一次**断言误判**：首轮 T05 红，原因是模型答「2026 年 11 月 19 日」（字间有空格），而断言只认无空格写法；修正断言后连跑 3 轮全过。这条记录留着，是因为它说明这套评估能区分「产品错」和「断言错」。详细口径、样本设计和限制见 [backend/tests/eval/README.md](backend/tests/eval/README.md)。
 
 可直接查看 [Agent 评估 HTML 报告](docs/agent-eval-report.html)。该报告由 2026-10-27 的历史 JSON 生成；老结果没有保存工具参数和 Ollama 状态，因此相应字段会明确标为未记录。后续评估可用 `backend/scripts/render_eval_report.py` 从新 JSON 生成完整明细报告。
 
